@@ -5,7 +5,6 @@ from typing import Any
 
 from config import LabConfig, load_config
 from memory_store import estimate_tokens
-from model_provider import build_chat_model
 
 
 @dataclass
@@ -15,61 +14,98 @@ class SessionState:
     prompt_tokens_processed: int = 0
 
 
+@dataclass
 class BaselineAgent:
-    """Student TODO: implement Agent A.
+    """Agent A: within-session memory only, no persistent profile, no compact."""
 
-    Requirements:
-    - Within-session memory only
-    - No persistent `User.md`
-    - Should forget long-term facts across new threads
-    """
+    config: LabConfig | None = None
+    force_offline: bool = False
+    sessions: dict[str, SessionState] = field(default_factory=dict)
+    langchain_agent: object | None = None
 
-    def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
-        self.config = config or load_config()
-        self.force_offline = force_offline
-        self.sessions: dict[str, SessionState] = {}
-
-        # TODO: optionally initialize a real LangChain/LangGraph agent when dependencies exist.
-        self.langchain_agent = None
+    def __post_init__(self) -> None:
+        if self.config is None:
+            self.config = load_config()
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """Student TODO: return the agent response and token accounting.
-
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-        """
-
-        raise NotImplementedError
+        if self.langchain_agent is not None and not self.force_offline:
+            return self._reply_live(thread_id, message)
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        st = self.sessions.get(thread_id)
+        return st.token_usage if st else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        st = self.sessions.get(thread_id)
+        return st.prompt_tokens_processed if st else 0
 
     def compaction_count(self, thread_id: str) -> int:
-        # Baseline has no compact memory.
+        return 0
+
+    def memory_file_size(self, user_id: str) -> int:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """Student TODO: implement a simple offline behavior.
+        st = self.sessions.setdefault(thread_id, SessionState())
+        st.messages.append({"role": "user", "content": message})
+        reply = _deterministic_ack(message)
+        st.messages.append({"role": "assistant", "content": reply})
+        new_msg_tokens = estimate_tokens(message) + estimate_tokens(reply)
+        st.token_usage += new_msg_tokens
+        st.prompt_tokens_processed += sum(
+            estimate_tokens(m["content"]) for m in st.messages
+        )
+        return {
+            "reply": reply,
+            "agent_tokens": new_msg_tokens,
+            "prompt_tokens_processed": st.prompt_tokens_processed,
+            "compactions": 0,
+        }
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        st = self.sessions.setdefault(thread_id, SessionState())
+        st.messages.append({"role": "user", "content": message})
+        system = (
+            "Bạn là AI agent baseline: chỉ nhớ trong cùng thread, "
+            "KHÔNG có User.md bền vững. Trả lời ngắn gọn, không cố nhớ "
+            "thông tin người dùng qua thread mới."
+        )
+        recent = [
+            {"role": m["role"], "content": m["content"]}
+            for m in st.messages[-10:]
+        ]
+        messages = [{"role": "system", "content": system}, *recent]
+        try:
+            reply = self.langchain_agent.invoke(messages).content
+        except Exception as exc:  # pragma: no cover
+            reply = f"[live error: {exc}] " + _deterministic_ack(message)
+        st.messages.append({"role": "assistant", "content": reply})
+        new_msg_tokens = estimate_tokens(message) + estimate_tokens(reply)
+        st.token_usage += new_msg_tokens
+        st.prompt_tokens_processed += sum(
+            estimate_tokens(m["content"]) for m in st.messages
+        )
+        return {
+            "reply": reply,
+            "agent_tokens": new_msg_tokens,
+            "prompt_tokens_processed": st.prompt_tokens_processed,
+            "compactions": 0,
+        }
 
-        raise NotImplementedError
+    def _maybe_build_langchain_agent(self) -> None:
+        if self.langchain_agent is not None:
+            return
+        try:
+            from model_provider import build_chat_model
+            self.langchain_agent = build_chat_model(self.config.model)
+        except Exception as exc:  # pragma: no cover
+            self.langchain_agent = None
+            print(f"[warn] baseline LangChain model not built: {exc}")
 
-    def _maybe_build_langchain_agent(self):
-        """Student TODO: optionally wire `create_agent` + `InMemorySaver` here.
 
-        Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
-        """
-
-        raise NotImplementedError
+def _deterministic_ack(message: str) -> str:
+    msg = message.strip()
+    if not msg:
+        return "Bạn muốn mình hỗ trợ gì?"
+    return f"Baseline ghi nhận: {msg[:120]}"
